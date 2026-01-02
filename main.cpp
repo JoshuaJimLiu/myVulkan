@@ -22,6 +22,124 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
   namespace fs = std::filesystem;
 #endif
 
+
+/*
+================================================================================
+【Vulkan Compute 今日学习笔记（可直接贴在 main.cpp 顶部）】
+
+这份注释不是“代码说明书”，而是把今天我们在 Vulkan Compute / Vulkan-Hpp(vk::raii) 里真正学到的关键规则，
+用工程化视角整理成一份“不会踩坑的心智模型”。
+
+-------------------------------------------------------------------------------
+0) 先理解一个最重要的词：CommandBuffer 的“录制(Recording)”是什么？
+-------------------------------------------------------------------------------
+你在 C++ 里调用 vkCmdXXX(...) 并不是“立刻让 GPU 执行”，而是在 CPU 侧往 VkCommandBuffer 里写一份
+“GPU 任务脚本 / 命令列表”。
+
+典型链路（从“我想跑 shader”到“CPU 能读回结果”）：
+  [Init阶段] 资源与可执行对象准备：
+    - 创建 Buffer / 分配并 Bind Memory（Vulkan 显式内存管理）
+    - 创建 DescriptorSetLayout / PipelineLayout（固定 shader 资源接口）
+    - 创建 ComputePipeline（SPIR-V shader + pipeline layout）
+    - 从 DescriptorPool 分配 DescriptorSet，并 vkUpdateDescriptorSets 写入具体 buffer 绑定
+
+  [每次执行/每step] 录制命令脚本：
+    vkBeginCommandBuffer(cmd)             // 进入 recording 状态，开始写脚本
+      vkCmdBindPipeline(cmd, ...)         // 选择要执行的 pipeline(shader)
+      vkCmdBindDescriptorSets(cmd, ...)   // 绑定 shader 要用的资源(A/B/C buffer 等)
+      vkCmdPushConstants(cmd, ...)        // 传小参数(维度/步长/layer idx 等)
+      vkCmdDispatch(cmd, ...)             // 安排一次 compute 工作（workgroup 数量）
+      vkCmdPipelineBarrier(cmd, ...)      // 声明顺序与可见性（非常关键）
+    vkEndCommandBuffer(cmd)               // 脚本写完，进入 executable 状态
+
+  [提交] GPU 才真正开始跑：
+    vkQueueSubmit(queue, cmd, fence/sem...)   // 把脚本交给队列（异步）
+    vkWaitForFences(device, fence, ...)       // CPU 等 GPU 完成（时间点同步）
+
+  [读回] 读回需要“完成 + 可见”两件事：
+    - Fence/Wait：保证 GPU 已经跑完（完成时刻）
+    - Barrier/Flush/Invalidate：保证写入对下一阶段可见（内存可见性）
+      * 如果是 HOST_COHERENT 内存，通常不需要 flush/invalidate，但仍需要 fence/barrier。
+
+PyTorch / CUDA Runtime 里这些步骤大多被框架隐藏（自动调度、自动同步、自动管理内存），
+Vulkan 则要求你显式表达：资源、绑定、同步、生命周期。
+
+-------------------------------------------------------------------------------
+1) Vulkan 相对 OpenCL/CUDA “更细粒度、更工程化、更高要求”的点（今天的核心体感）
+-------------------------------------------------------------------------------
+(1) 显式资源/内存管理
+  - VkBuffer/VkImage 只是“资源描述句柄”，真正存储是 VkDeviceMemory。
+  - 你必须自己选 memoryTypeIndex、allocate、bind。
+  - 工程上常用 VMA 之类 allocator 来降低样板代码。
+
+(2) 显式绑定模型（Descriptor）
+  - DescriptorSetLayout：声明 shader 需要什么资源（binding/type/count/stage）
+  - DescriptorSet：本次执行用哪一个具体 buffer/image
+  - PipelineLayout：把 “descriptor接口 + push constants” 固化成 pipeline 的 ABI
+
+(3) 显式同步与可见性
+  - Fence：CPU 等 GPU 完成（时间点）
+  - Semaphore：GPU-GPU 阶段/队列衔接
+  - Barrier：声明“谁写 -> 谁读”的顺序与可见性（stage mask + access mask）
+  - 很多 bug 的根源不是算错，而是“写了但不可见 / 顺序不对”。
+
+-------------------------------------------------------------------------------
+2) 今日最关键的坑：DescriptorSet 生命周期 & CommandBuffer invalid（你遇到的 VVL 大爆炸）
+-------------------------------------------------------------------------------
+【硬规则】
+  如果某个 VkCommandBuffer 在录制时引用/绑定过某个 VkDescriptorSet，
+  那么在该 command buffer 仍可能被执行或仍被认为有效期间：
+    - 你不能 destroy/free/reset pool 导致这个 descriptor set 失效
+    - 你不能 update 这个 descriptor set（除非启用了 UPDATE_AFTER_BIND 全套特性）
+否则验证层会把该 command buffer 标记为 INVALID（“已损坏”），随后你会看到连锁报错：
+  vkCmdBindDescriptorSets / vkCmdPushConstants / vkCmdDispatch / vkCmdPipelineBarrier / vkEndCommandBuffer
+  都会被提示 “command buffer not in recording” 或 “invalid state”
+表面像“主循环坏了”，本质是“引用对象（descriptor set）被你弄失效了”。
+
+【工程化推荐修法（我们今天确认过最标准的方式）】
+  - 预分配固定的 descriptor sets（例如 ping-pong 需要 2~3 套）
+  - 循环/训练 step 内只做 bind，不做 update/free/reset pool
+  - 如果需要 ping-pong，把“不同输入/输出组合”做成不同 descriptor set，初始化阶段写死。
+
+【不推荐但存在的替代方案】
+  - 启用 UPDATE_AFTER_BIND（descriptor indexing）全套 feature + layout binding flags + pool flags
+    复杂且容易引入更隐蔽的同步/一致性问题，不适合作为学习阶段默认路径。
+
+-------------------------------------------------------------------------------
+3) Vulkan-Hpp / vk::raii 的“RAII 坑”（今天也踩到了）
+-------------------------------------------------------------------------------
+vk::raii 能把 “谁创建谁销毁” 变成析构自动释放，但也带来一个非常常见的坑：
+
+【坑：从临时 vk::raii::DescriptorSets 容器里取出 set】
+  例如：
+    auto ds = vk::raii::DescriptorSets(device, allocInfo)[0];
+  如果这个 DescriptorSets 容器是临时对象，它会在语句结束就析构，
+  析构时会自动 free 里面的 descriptor sets，导致 ds 变成悬空引用/已被释放，
+  后续被 command buffer 绑定后就会触发 invalid/一串 VVL。
+
+【经验法则】
+  - descriptor sets / pool / pipeline layout 等必须是“长寿命对象”
+  - 不要把它们放在 step 循环的局部临时变量里
+  - 尤其避免“从临时容器 move/拷贝出 descriptor set”导致的隐式 free
+
+-------------------------------------------------------------------------------
+4) 关于“Compute 比 Graphics 简单吗？”与学习路径
+-------------------------------------------------------------------------------
+Compute pipeline 相对 graphics pipeline 通常状态更少（没有 render pass / framebuffer / vertex input 等），
+更容易把注意力集中在 Vulkan 的“核心共性”：资源、绑定、同步、队列、命令录制与生命周期。
+因此从 compute 入手学习 Vulkan 是合理路径：先吃透显式 API 的骨架与坑，再扩展到 graphics。
+
+-------------------------------------------------------------------------------
+5) 关于 Hpp 的代价与动态 dispatch 的性能
+-------------------------------------------------------------------------------
+- Vulkan-Hpp/vk::raii 的主要代价通常是：编译时间更长、模板实例更多。
+- 运行时性能通常变化很小；动态加载/函数指针 dispatch 的额外开销相对 GPU kernel/dispatch 来说一般可忽略。
+- 真正的性能瓶颈更多来自：内存路径、barrier 过多、workgroup 配置、访存模式、pipeline/descriptor 管理策略等。
+
+================================================================================
+*/
+
+
 // =====================================================================================
 // 0) 工具：读 spv（优先 cwd，其次 exe 目录）
 // =====================================================================================
