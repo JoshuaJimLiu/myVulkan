@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set=0, binding=0) readonly  buffer BufY { float Y[]; };
+layout(set=0, binding=1) readonly  buffer BufT { float T[]; };
+layout(set=0, binding=2) writeonly buffer BufDY { float dY[]; };
+layout(set=0, binding=3) writeonly buffer BufLT { float lossTerm[]; }; // (Y-T)^2
+
+layout(push_constant) uniform PC {
+    uint N;       // total elements = Batch * DimOut
+    float scale;  // 2 / N
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.N) return;
+
+    float diff = Y[idx] - T[idx];
+    lossTerm[idx] = diff * diff;
+    dY[idx] = pc.scale * diff;
+}

@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set=0, binding=0) readonly  buffer BufIn  { float In[];  };
+layout(set=0, binding=1) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+    uint N;   // input length
+    uint _p1;
+    uint _p2;
+    uint _p3;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+
+    // 每个 group 处理一段区间，2*256 个元素
+    uint start = gid * (256u * 2u);
+
+    float sum = 0.0;
+    uint i0 = start + tid;
+    uint i1 = start + tid + 256u;
+
+    if (i0 < pc.N) sum += In[i0];
+    if (i1 < pc.N) sum += In[i1];
+
+    sdata[tid] = sum;
+    barrier();
+
+    // reduction
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) sdata[tid] += sdata[tid + offset];
+        barrier();
+    }
+
+    if (tid == 0u) Out[gid] = sdata[0];
+}

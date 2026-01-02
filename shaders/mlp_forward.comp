@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set=0, binding=0) readonly  buffer BufX { float X[]; };
+layout(set=0, binding=1) readonly  buffer BufW { float W[]; };
+layout(set=0, binding=2) readonly  buffer BufB { float B[]; };
+layout(set=0, binding=3) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint Batch;
+    uint InDim;
+    uint OutDim;
+    uint UseRelu; // 1: hidden layer, 0: output layer
+} pc;
+
+void main() {
+    uint o = gl_GlobalInvocationID.x; // out index
+    uint b = gl_GlobalInvocationID.y; // batch index
+    if (b >= pc.Batch || o >= pc.OutDim) return;
+
+    uint xBase = b * pc.InDim;
+    float acc = B[o];
+    for (uint i = 0; i < pc.InDim; ++i) {
+        acc += X[xBase + i] * W[i * pc.OutDim + o];
+    }
+    if (pc.UseRelu != 0u) acc = max(acc, 0.0);
+    Y[b * pc.OutDim + o] = acc;
+}

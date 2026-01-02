@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set=0, binding=0) readonly  buffer BufAIn  { float AIn[];  };
+layout(set=0, binding=1) readonly  buffer BufDOut { float dOut[]; };
+layout(set=0, binding=2) readonly  buffer BufAOut { float AOut[]; }; // for relu mask
+layout(set=0, binding=3) writeonly buffer BufDW   { float dW[];   };
+
+layout(push_constant) uniform PC {
+    uint Batch;
+    uint InDim;
+    uint OutDim;
+    uint UseReluMask;
+} pc;
+
+shared float ssum[256];
+
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint i = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (o >= pc.OutDim || i >= pc.InDim) return;
+
+    float sum = 0.0;
+    for (uint b = tid; b < pc.Batch; b += 256u) {
+        float dz = dOut[b * pc.OutDim + o];
+        if (pc.UseReluMask != 0u) dz *= (AOut[b * pc.OutDim + o] > 0.0) ? 1.0 : 0.0;
+        float a = AIn[b * pc.InDim + i];
+        sum += a * dz;
+    }
+
+    ssum[tid] = sum;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) ssum[tid] += ssum[tid + offset];
+        barrier();
+    }
+
+    if (tid == 0u) dW[i * pc.OutDim + o] = ssum[0];
+}

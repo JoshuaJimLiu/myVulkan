@@ -1,0 +1,38 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set=0, binding=0) readonly  buffer BufDOut { float dOut[]; };
+layout(set=0, binding=1) readonly  buffer BufAOut { float AOut[]; }; // for relu mask
+layout(set=0, binding=2) writeonly buffer BufDB  { float dB[];   };
+
+layout(push_constant) uniform PC {
+    uint Batch;
+    uint OutDim;
+    uint UseReluMask;
+    uint _pad;
+} pc;
+
+shared float ssum[256];
+
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (o >= pc.OutDim) return;
+
+    float sum = 0.0;
+    for (uint b = tid; b < pc.Batch; b += 256u) {
+        float dz = dOut[b * pc.OutDim + o];
+        if (pc.UseReluMask != 0u) dz *= (AOut[b * pc.OutDim + o] > 0.0) ? 1.0 : 0.0;
+        sum += dz;
+    }
+
+    ssum[tid] = sum;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) ssum[tid] += ssum[tid + offset];
+        barrier();
+    }
+
+    if (tid == 0u) dB[o] = ssum[0];
+}
