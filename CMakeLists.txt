@@ -28,22 +28,21 @@ if (NOT GLSLC)
     message(FATAL_ERROR "glslc not found. Install Vulkan SDK and ensure glslc is in PATH (or set VULKAN_SDK).")
 endif()
 
-set(SHADER_SRC ${CMAKE_CURRENT_SOURCE_DIR}/matmul.comp)
-set(SHADER_SPV ${CMAKE_CURRENT_BINARY_DIR}/matmul.comp.spv)
+set(SHADER_SRC ${CMAKE_CURRENT_SOURCE_DIR}/mlp_layer.comp)
+set(SHADER_SPV ${CMAKE_CURRENT_BINARY_DIR}/mlp_layer.comp.spv)
 
 add_custom_command(
         OUTPUT ${SHADER_SPV}
         COMMAND ${GLSLC} -O ${SHADER_SRC} -o ${SHADER_SPV}
         DEPENDS ${SHADER_SRC}
-        COMMENT "Compiling shader: matmul.comp -> matmul.comp.spv"
+        COMMENT "Compiling shader: mlp_layer.comp -> mlp_layer.comp.spv"
 )
 
 add_custom_target(shaders DEPENDS ${SHADER_SPV})
 add_dependencies(vulkan_mm_demo shaders)
 
-# copy spv next to exe
 add_custom_command(TARGET vulkan_mm_demo POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${SHADER_SPV}
-        $<TARGET_FILE_DIR:vulkan_mm_demo>/matmul.comp.spv
+        $<TARGET_FILE_DIR:vulkan_mm_demo>/mlp_layer.comp.spv
 )

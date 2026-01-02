@@ -1,0 +1,41 @@
+#version 450
+
+// 你之前偏好 outDim < 32，所以 local_size_x = 32 很合适；也可改成 64/128
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// set=0: 这一层的输入/参数/输出
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 3) writeonly buffer BufY { float Y[]; };
+
+// push constants：每层都会变（inDim/outDim/是否relu）
+layout(push_constant) uniform PC {
+    uint Batch;
+    uint InDim;
+    uint OutDim;
+    uint UseRelu; // 1: hidden layer relu, 0: output layer linear
+} pc;
+
+void main() {
+    uint o = gl_GlobalInvocationID.x; // out neuron index
+    uint b = gl_GlobalInvocationID.y; // batch index
+
+    if (b >= pc.Batch || o >= pc.OutDim) return;
+
+    // X 的一行起始
+    uint xBase = b * pc.InDim;
+
+    // 累加 X[b, i] * W[i, o]
+    float acc = B[o];
+    for (uint i = 0; i < pc.InDim; ++i) {
+        // W: [InDim, OutDim], row-major: W[i*out + o]
+        acc += X[xBase + i] * W[i * pc.OutDim + o];
+    }
+
+    if (pc.UseRelu != 0u) {
+        acc = max(acc, 0.0);
+    }
+
+    Y[b * pc.OutDim + o] = acc;
+}
