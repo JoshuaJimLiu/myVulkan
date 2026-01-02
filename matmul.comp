@@ -1,0 +1,46 @@
+#version 450
+
+// 教学点：local_size_x/y/z 是“每个 workgroup 里线程数”
+// - GPU 会以 workgroup 为调度单位（类似 CUDA block / OpenCL workgroup）
+// - gl_GlobalInvocationID 是全局线程坐标（workgroupID * localSize + localInvocationID）
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// 我们用 storage buffer（SSBO）承载矩阵数据：
+// - A: MxK
+// - B: KxN
+// - C: MxN
+// 都按 row-major（一维数组）存储。
+// Vulkan 绑定关系：set=0, binding=0/1/2
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+// Push Constant：非常适合传小参数（这里是 M/K/N）
+// - 好处：不用额外创建 uniform buffer
+// - 限制：容量小（见设备 limits.maxPushConstantsSize）
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint K;
+    uint N;
+} pc;
+
+void main() {
+    // 约定：x 维对应列 col，y 维对应行 row
+    uint col = gl_GlobalInvocationID.x; // [0..N)
+    uint row = gl_GlobalInvocationID.y; // [0..M)
+
+    if (row >= pc.M || col >= pc.N) return;
+
+    float acc = 0.0;
+    uint aBase = row * pc.K;
+
+    // 最朴素 matmul：C[row,col] = sum_k A[row,k] * B[k,col]
+    // 这不是高性能版本（没用 shared memory / tiling），但最清晰，适合学习 pipeline/dispatch/descriptor。
+    for (uint k = 0; k < pc.K; ++k) {
+        float a = A[aBase + k];
+        float b = B[k * pc.N + col];
+        acc += a * b;
+    }
+
+    C[row * pc.N + col] = acc;
+}
