@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
+#include <chrono>
 /*
 ================================================================================
 Vulkan Compute 最小 Demo：矩阵乘法 C = A(MxK) * B(KxN)，并与 CPU 结果对比。
@@ -36,7 +36,94 @@ Vulkan Compute 最小 Demo：矩阵乘法 C = A(MxK) * B(KxN)，并与 CPU 结�
 ================================================================================
 */
 
-// 简单的错误检查宏：Vulkan 大多数 API 返回 VkResult
+
+// -----------------------------
+// 0) Validation Layer + Debug Utils
+// -----------------------------
+static const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+
+// 枚举是否存在某个 instance layer
+static bool hasInstanceLayer(const char* name) {
+    uint32_t count = 0;
+    vkEnumerateInstanceLayerProperties(&count, nullptr);
+    std::vector<VkLayerProperties> props(count);
+    vkEnumerateInstanceLayerProperties(&count, props.data());
+    for (auto& p : props) {
+        if (std::string(p.layerName) == name) return true;
+    }
+    return false;
+}
+
+// 枚举是否存在某个 instance extension
+static bool hasInstanceExtension(const char* name) {
+    uint32_t count = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> exts(count);
+    vkEnumerateInstanceExtensionProperties(nullptr, &count, exts.data());
+    for (auto& e : exts) {
+        if (std::string(e.extensionName) == name) return true;
+    }
+    return false;
+}
+
+// Debug messenger 回调：validation layer 的报错/警告会走这里
+static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT* callbackData,
+    void* userData) {
+
+    (void)type;
+    (void)userData;
+
+    const char* sev =
+        (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" :
+        (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) ? "WARN" :
+        (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT) ? "INFO" : "VERBOSE";
+
+    std::cerr << "[VULKAN " << sev << "] " << callbackData->pMessage << "\n";
+    return VK_FALSE;
+}
+
+static VkDebugUtilsMessengerCreateInfoEXT makeDebugMessengerCI() {
+    VkDebugUtilsMessengerCreateInfoEXT ci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    ci.messageSeverity =
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    ci.messageType =
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    ci.pfnUserCallback = debugCallback;
+    return ci;
+}
+
+// debug utils 是 extension 函数，需要 vkGetInstanceProcAddr
+static VkResult CreateDebugUtilsMessengerEXT(
+    VkInstance instance,
+    const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkDebugUtilsMessengerEXT* pMessenger) {
+
+    auto fn = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+        instance, "vkCreateDebugUtilsMessengerEXT");
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return fn(instance, pCreateInfo, pAllocator, pMessenger);
+}
+
+static void DestroyDebugUtilsMessengerEXT(
+    VkInstance instance,
+    VkDebugUtilsMessengerEXT messenger,
+    const VkAllocationCallbacks* pAllocator) {
+
+    auto fn = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+        instance, "vkDestroyDebugUtilsMessengerEXT");
+    if (fn) fn(instance, messenger, pAllocator);
+}
+
+// -----------------------------
+// 简单的错误检查宏
+// -----------------------------
 static void VK_CHECK(VkResult r, const char* msg) {
     if (r != VK_SUCCESS) {
         throw std::runtime_error(std::string(msg) + " (VkResult=" + std::to_string(r) + ")");
@@ -172,9 +259,9 @@ int main() {
         // =========================================================================
         // (0) 问题规模：你可以改这里验证不同规模
         // =========================================================================
-        const uint32_t M = 996;
-        const uint32_t K = 114;
-        const uint32_t N = 514;
+        const uint32_t M = 32;
+        const uint32_t K = 64;
+        const uint32_t N = 512;
 
         const size_t bytesA = size_t(M) * K * sizeof(float);
         const size_t bytesB = size_t(K) * N * sizeof(float);
@@ -186,10 +273,24 @@ int main() {
         // - Instance 负责：加载 Vulkan 驱动、枚举物理设备、启用 layer/extension。
         // - 你真正执行 compute 的资源/队列属于 VkDevice（逻辑设备），不是 instance。
         //
-        // 注意：为了最小 demo，这里不启用 validation layer；
-        // 但你真实开发时强烈建议加上 VK_LAYER_KHRONOS_validation + debug messenger，
-        // 它能把 90% 的同步/绑定/布局错误直接报出来。
-        // =========================================================================
+        // 启用 validation layer + debug utils messenger
+
+        const bool enableValidation = hasInstanceLayer(kValidationLayer);
+        const bool hasDebugUtils = hasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+
+        if (!enableValidation) {
+            std::cerr << "Warning: VK_LAYER_KHRONOS_validation not found. Running WITHOUT validation.\n";
+        }
+        if (enableValidation && !hasDebugUtils) {
+            std::cerr << "Warning: VK_EXT_debug_utils not found. Running validation but without debug messenger.\n";
+        }
+        std::vector<const char*> layers;
+        std::vector<const char*> exts;
+        if (enableValidation) {
+            layers.push_back(kValidationLayer);
+            if (hasDebugUtils) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
+
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "VulkanComputeMatMulDemo";
         app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -197,11 +298,26 @@ int main() {
         app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
         app.apiVersion = VK_API_VERSION_1_1;
 
+        // 小技巧：把 dbgCI 挂到 pNext，上报 instance 创建阶段的问题
+        VkDebugUtilsMessengerCreateInfoEXT dbgCI{};
+        if (enableValidation && hasDebugUtils) dbgCI = makeDebugMessengerCI();
+
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
+        ici.enabledLayerCount = (uint32_t)layers.size();
+        ici.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
+        ici.enabledExtensionCount = (uint32_t)exts.size();
+        ici.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        ici.pNext = (enableValidation && hasDebugUtils) ? &dbgCI : nullptr;
 
         VkInstance instance = VK_NULL_HANDLE;
         VK_CHECK(vkCreateInstance(&ici, nullptr, &instance), "vkCreateInstance failed");
+        VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+
+        if (enableValidation && hasDebugUtils) {
+            VK_CHECK(CreateDebugUtilsMessengerEXT(instance, &dbgCI, nullptr, &messenger),
+                     "CreateDebugUtilsMessengerEXT failed");
+        }
 
         // =========================================================================
         // (2) 选择 VkPhysicalDevice + compute queue family
@@ -265,6 +381,22 @@ int main() {
                   << props.limits.maxComputeWorkGroupCount[0] << ", "
                   << props.limits.maxComputeWorkGroupCount[1] << ", "
                   << props.limits.maxComputeWorkGroupCount[2] << "\n";
+
+        // queue family 的 timestampValidBits=0 表示不支持 timestamp
+        uint32_t timestampValidBits = 0;
+        {
+            uint32_t qCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(phys, &qCount, nullptr);
+            std::vector<VkQueueFamilyProperties> qProps(qCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(phys, &qCount, qProps.data());
+            timestampValidBits = qProps[computeQF].timestampValidBits;
+        }
+        const bool supportsTimestamps =
+            (timestampValidBits != 0) && (props.limits.timestampComputeAndGraphics == VK_TRUE);
+
+        std::cout << "supportsTimestamps: " << (supportsTimestamps ? "YES" : "NO")
+                  << " (timestampValidBits=" << timestampValidBits
+                  << ", timestampComputeAndGraphics=" << (props.limits.timestampComputeAndGraphics ? "YES" : "NO") << ")\n";
 
         // =========================================================================
         // (3) VkDevice（逻辑设备）+ VkQueue（执行队列）
@@ -491,6 +623,17 @@ int main() {
         vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
 
         // =========================================================================
+        // (10) GPU timestamp query（可选）
+        // =========================================================================
+        VkQueryPool queryPool = VK_NULL_HANDLE;
+        if (supportsTimestamps) {
+            VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 2; // start/end
+            VK_CHECK(vkCreateQueryPool(device, &qpci, nullptr, &queryPool), "vkCreateQueryPool failed");
+        }
+
+        // =========================================================================
         // (10) 录制 CommandBuffer：bind + push constants + dispatch + barrier
         //
         // 关键概念：dispatch 是异步的，你只是把命令录到 cmd 里。
@@ -517,6 +660,12 @@ int main() {
         VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer failed");
 
+        if (supportsTimestamps) {
+            vkCmdResetQueryPool(cmd, queryPool, 0, 2);
+            // start timestamp：在 compute 阶段记录“前”
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 0);
+        }
+
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &dset, 0, nullptr);
 
@@ -528,6 +677,12 @@ int main() {
         uint32_t gy = ceilDiv(M, 16);
         vkCmdDispatch(cmd, gx, gy, 1);
 
+        if (supportsTimestamps) {
+            // end timestamp：同样在 compute 阶段记录“后”（确保 dispatch 的 compute 工作完成）
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 1);
+        }
+
+        // 让 shader 写 bufC 对 host 读可见
         VkBufferMemoryBarrier bmb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         bmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -568,8 +723,31 @@ int main() {
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
 
+        auto tSubmit0 = std::chrono::high_resolution_clock::now();
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit failed");
         VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences failed");
+        auto tSubmit1 = std::chrono::high_resolution_clock::now();
+
+        double gpuWallMs = std::chrono::duration<double, std::milli>(tSubmit1 - tSubmit0).count();
+
+        // 读 timestamp（若支持）
+        double gpuTimestampMs = -1.0;
+        if (supportsTimestamps) {
+            uint64_t ts[2] = {0, 0};
+            VkResult qr = vkGetQueryPoolResults(
+                device, queryPool,
+                0, 2,
+                sizeof(ts), ts,
+                sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+            );
+            VK_CHECK(qr, "vkGetQueryPoolResults failed");
+
+            // timestampPeriod 单位：ns/tick
+            // elapsed_ns = (ts1 - ts0) * period
+            double elapsedNs = double(ts[1] - ts[0]) * double(props.limits.timestampPeriod);
+            gpuTimestampMs = elapsedNs / 1e6;
+        }
 
         // =========================================================================
         // (12) CPU 参考计算 + 误差对比
@@ -578,7 +756,13 @@ int main() {
         // 但这个简单 matmul 一般误差会非常小。
         // =========================================================================
         std::vector<float> cpuC(size_t(M) * N);
+
+        auto tCpu0 = std::chrono::high_resolution_clock::now();
         cpuMatMul(A, B, cpuC.data(), M, K, N);
+        auto tCpu1 = std::chrono::high_resolution_clock::now();
+        double cpuMs = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count();
+
+        // compare
 
         float maxAbsErr = 0.f;
         float maxRelErr = 0.f;
@@ -596,6 +780,15 @@ int main() {
         std::cout << "Max rel error: " << maxRelErr << "\n";
         std::cout << "Sample C[0]: gpu=" << C[0] << " cpu=" << cpuC[0] << "\n";
 
+        std::cout << "CPU time (reference): " << cpuMs << " ms\n";
+        std::cout << "GPU time (submit->fence wall): " << gpuWallMs << " ms\n";
+        if (supportsTimestamps) {
+            std::cout << "GPU time (timestamps, compute stage): " << gpuTimestampMs << " ms\n";
+        } else {
+            std::cout << "GPU timestamps not supported -> skipped timestamp timing.\n";
+        }
+
+
         // =========================================================================
         // (13) 清理资源（Vulkan 里资源生命周期你要负责）
         //
@@ -603,6 +796,8 @@ int main() {
         // demo 简化：我们已经 wait fence，GPU 不再使用资源，安全销毁。
         // =========================================================================
         vkDestroyFence(device, fence, nullptr);
+
+        if (queryPool) vkDestroyQueryPool(device, queryPool, nullptr);
 
         vkDestroyDescriptorPool(device, descPool, nullptr);
         vkDestroyPipeline(device, pipeline, nullptr);
@@ -616,6 +811,9 @@ int main() {
 
         vkDestroyCommandPool(device, cmdPool, nullptr);
         vkDestroyDevice(device, nullptr);
+        if (enableValidation && hasDebugUtils && messenger != VK_NULL_HANDLE) {
+            DestroyDebugUtilsMessengerEXT(instance, messenger, nullptr);
+        }
         vkDestroyInstance(instance, nullptr);
 
         return 0;
