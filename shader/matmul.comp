@@ -1,0 +1,26 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M; // A: MxK
+    uint K;
+    uint N; // B: KxN, C: MxN
+} pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    if (row >= pc.M || col >= pc.N) return;
+
+    float acc = 0.0;
+    // Row-major: A[row*K + k], B[k*N + col], C[row*N + col]
+    for (uint k = 0; k < pc.K; ++k) {
+        acc += A[row * pc.K + k] * B[k * pc.N + col];
+    }
+    C[row * pc.N + col] = acc;
+}
