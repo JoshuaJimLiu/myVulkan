@@ -1,3 +1,4 @@
+// main.cpp
 #include <vulkan/vulkan.hpp>
 #include <vulkan/vulkan_raii.hpp>
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
@@ -13,6 +14,7 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #if __has_include(<filesystem>)
@@ -20,7 +22,9 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
   namespace fs = std::filesystem;
 #endif
 
-// ------------------------------- utils: read spv -------------------------------
+// =====================================================================================
+// 0) 工具：读 spv（优先 cwd，其次 exe 目录）
+// =====================================================================================
 static std::vector<char> readFileBytes(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Failed to open file: " + path);
@@ -42,11 +46,12 @@ static std::vector<char> readSpvWithFallback(int argc, char** argv, const char* 
         return readFileBytes((exeDir / spvName).string());
     } catch (...) {}
 #endif
-
     throw std::runtime_error(std::string("Cannot find ") + spvName + ". Ensure CMake copied it next to the executable.");
 }
 
-// ------------------------------- validation helpers -------------------------------
+// =====================================================================================
+// 1) Validation / Debug Utils
+// =====================================================================================
 static bool hasLayer(const char* name) {
     auto layers = vk::enumerateInstanceLayerProperties();
     for (auto& l : layers) if (std::string(l.layerName) == name) return true;
@@ -62,6 +67,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT* cb,
     void*) {
+
     const char* sev =
         (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" :
         (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) ? "WARN" :
@@ -70,26 +76,25 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     return VK_FALSE;
 }
 
-// ------------------------------- memory helpers -------------------------------
+// =====================================================================================
+// 2) 显式内存：找 memoryTypeIndex
+// =====================================================================================
 static uint32_t findMemoryTypeIndex(vk::PhysicalDevice phys, uint32_t typeBits, vk::MemoryPropertyFlags props) {
     auto mp = phys.getMemoryProperties();
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-        bool typeOk  = (typeBits & (1u << i)) != 0;
-        bool propOk  = (mp.memoryTypes[i].propertyFlags & props) == props;
+        bool typeOk = (typeBits & (1u << i)) != 0;
+        bool propOk = (mp.memoryTypes[i].propertyFlags & props) == props;
         if (typeOk && propOk) return i;
     }
     throw std::runtime_error("No suitable memory type found.");
 }
 
-/*
-  一个“最小够用”的 buffer RAII：
-  - demo 用 HOST_VISIBLE|HOST_COHERENT：CPU 可直接写入/读回
-  - 真实工程通常 W/b/activation 放 DEVICE_LOCAL，用 staging 做上传/下载
-*/
+// =====================================================================================
+// 3) 最小 RAII Buffer：HOST_VISIBLE|HOST_COHERENT，便于教学与查错
+// =====================================================================================
 struct MappedBuffer {
     vk::DeviceSize size = 0;
     void* mapped = nullptr;
-
     vk::raii::DeviceMemory memory{nullptr};
     vk::raii::Buffer buffer{nullptr};
 
@@ -104,12 +109,9 @@ struct MappedBuffer {
     {
         buffer = vk::raii::Buffer(device, vk::BufferCreateInfo({}, sz, usage, vk::SharingMode::eExclusive));
         vk::MemoryRequirements req = buffer.getMemoryRequirements();
-
         uint32_t memType = findMemoryTypeIndex(phys, req.memoryTypeBits, memProps);
         memory = vk::raii::DeviceMemory(device, vk::MemoryAllocateInfo(req.size, memType));
-
         buffer.bindMemory(*memory, 0);
-
         if (memProps & vk::MemoryPropertyFlagBits::eHostVisible) {
             mapped = memory.mapMemory(0, sz);
         }
@@ -142,122 +144,202 @@ struct MappedBuffer {
     MappedBuffer& operator=(const MappedBuffer&) = delete;
 };
 
-// ------------------------------- MLP CPU reference -------------------------------
-static inline float relu(float x) { return x > 0.f ? x : 0.f; }
+// =====================================================================================
+// 4) CPU 参考：forward + MSE + backward（用于对比 GPU 正确性）
+// =====================================================================================
+static inline float relu_cpu(float x) { return x > 0.f ? x : 0.f; }
 
-/*
-  我们把网络定义为 dims: [d0, d1, ..., dL]
-  其中 L = hiddenLayers + 1（最后一层输出层）
-  第 l 层参数：
-    W[l] : [dims[l], dims[l+1]] row-major
-    B[l] : [dims[l+1]]
-*/
-static void cpuMlpForward(
-    const float* X0, float* Y,
-    uint32_t Batch,
+struct CpuMlpCache {
+    std::vector<std::vector<float>> A; // A[0..L]
+};
+
+static void cpu_forward_mlp(
+    const float* X0, uint32_t B,
     const std::vector<uint32_t>& dims,
     const std::vector<std::vector<float>>& Ws,
-    const std::vector<std::vector<float>>& Bs)
+    const std::vector<std::vector<float>>& Bs,
+    CpuMlpCache& cache)
 {
     const uint32_t L = (uint32_t)Ws.size();
-    // 中间激活：我们用两个临时 buffer ping-pong（CPU 侧）
-    std::vector<float> tmpA(Batch * dims[1]);
-    std::vector<float> tmpB; // 可能需要更大，按需 resize
-
-    const float* curIn = X0;
-    std::vector<float>* curOutBuf = &tmpA;
+    cache.A.assign(L + 1, {});
+    cache.A[0].assign(X0, X0 + (uint64_t)B * dims[0]);
 
     for (uint32_t l = 0; l < L; ++l) {
-        uint32_t inD  = dims[l];
-        uint32_t outD = dims[l + 1];
+        uint32_t inD = dims[l], outD = dims[l + 1];
+        cache.A[l + 1].assign((uint64_t)B * outD, 0.f);
 
-        if (l == L - 1) {
-            // 最后一层输出直接写到 Y
-            for (uint32_t b = 0; b < Batch; ++b) {
-                for (uint32_t o = 0; o < outD; ++o) {
-                    float acc = Bs[l][o];
-                    for (uint32_t i = 0; i < inD; ++i) {
-                        acc += curIn[b * inD + i] * Ws[l][i * outD + o];
-                    }
-                    Y[b * outD + o] = acc; // output layer: linear
-                }
+        const float* Ain = cache.A[l].data();
+        const float* W = Ws[l].data();
+        const float* b = Bs[l].data();
+        float* Aout = cache.A[l + 1].data();
+
+        for (uint32_t bb = 0; bb < B; ++bb) {
+            uint32_t aBase = bb * inD;
+            uint32_t yBase = bb * outD;
+            for (uint32_t o = 0; o < outD; ++o) {
+                float acc = b[o];
+                for (uint32_t i = 0; i < inD; ++i) acc += Ain[aBase + i] * W[i * outD + o];
+                Aout[yBase + o] = (l == L - 1) ? acc : relu_cpu(acc);
             }
-        } else {
-            // hidden layer: relu
-            curOutBuf->assign(Batch * outD, 0.f);
-            for (uint32_t b = 0; b < Batch; ++b) {
-                for (uint32_t o = 0; o < outD; ++o) {
-                    float acc = Bs[l][o];
-                    for (uint32_t i = 0; i < inD; ++i) {
-                        acc += curIn[b * inD + i] * Ws[l][i * outD + o];
-                    }
-                    (*curOutBuf)[b * outD + o] = relu(acc);
-                }
-            }
-
-            // 下一层输入 = 当前输出
-            curIn = curOutBuf->data();
-
-            // 交换输出临时 buffer（为下一层准备）
-            if (tmpB.size() != Batch * dims[l + 2]) tmpB.resize(Batch * dims[l + 2]);
-            curOutBuf = (curOutBuf == &tmpA) ? &tmpB : &tmpA;
         }
     }
 }
 
-// ------------------------------- push constants -------------------------------
-struct PushConsts {
-    uint32_t Batch;
-    uint32_t InDim;
-    uint32_t OutDim;
-    uint32_t UseRelu; // 1 hidden relu, 0 output linear
-};
+static float cpu_mse_loss_and_dAout(
+    const float* Y, const float* T,
+    uint32_t B, uint32_t dL,
+    std::vector<float>& dY)
+{
+    uint64_t N = (uint64_t)B * dL;
+    double sum = 0.0;
+    dY.assign(N, 0.f);
 
-// ------------------------------- tiny CLI parse -------------------------------
-static uint32_t parseArgU32(int argc, char** argv, const std::string& key, uint32_t def) {
-    // 支持：--batch=1024 这种格式
-    std::string prefix = "--" + key + "=";
+    for (uint64_t i = 0; i < N; ++i) {
+        float diff = Y[i] - T[i];
+        sum += double(diff) * double(diff);
+    }
+    float loss = (float)(sum / double(N));
+    float scale = 2.0f / float(N);
+    for (uint64_t i = 0; i < N; ++i) dY[i] = scale * (Y[i] - T[i]);
+    return loss;
+}
+
+static void cpu_backward_mlp_mse(
+    uint32_t B,
+    const std::vector<uint32_t>& dims,
+    const std::vector<std::vector<float>>& Ws,
+    const CpuMlpCache& cache,
+    const std::vector<float>& dA_L, // dY from MSE
+    std::vector<std::vector<float>>& dW,
+    std::vector<std::vector<float>>& dB,
+    std::vector<float>& dA0)
+{
+    const uint32_t L = (uint32_t)Ws.size();
+    dW.assign(L, {});
+    dB.assign(L, {});
+    std::vector<std::vector<float>> dA(L + 1);
+    std::vector<std::vector<float>> dZ(L);
+
+    dA[L] = dA_L;
+
+    for (int l = (int)L - 1; l >= 0; --l) {
+        uint32_t inD = dims[l], outD = dims[l + 1];
+
+        // dZ
+        dZ[l].assign((uint64_t)B * outD, 0.f);
+        for (uint32_t bb = 0; bb < B; ++bb) {
+            uint64_t base = (uint64_t)bb * outD;
+            for (uint32_t o = 0; o < outD; ++o) {
+                float g = dA[l + 1][base + o];
+                if (l != (int)L - 1) g *= (cache.A[l + 1][base + o] > 0.f) ? 1.f : 0.f;
+                dZ[l][base + o] = g;
+            }
+        }
+
+        // db
+        dB[l].assign(outD, 0.f);
+        for (uint32_t o = 0; o < outD; ++o) {
+            double s = 0.0;
+            for (uint32_t bb = 0; bb < B; ++bb) s += dZ[l][(uint64_t)bb * outD + o];
+            dB[l][o] = (float)s;
+        }
+
+        // dW = A^T dZ
+        dW[l].assign((uint64_t)inD * outD, 0.f);
+        for (uint32_t i = 0; i < inD; ++i) {
+            for (uint32_t o = 0; o < outD; ++o) {
+                double s = 0.0;
+                for (uint32_t bb = 0; bb < B; ++bb) {
+                    float a = cache.A[l][(uint64_t)bb * inD + i];
+                    float dz = dZ[l][(uint64_t)bb * outD + o];
+                    s += double(a) * double(dz);
+                }
+                dW[l][(uint64_t)i * outD + o] = (float)s;
+            }
+        }
+
+        // dA = dZ * W^T
+        dA[l].assign((uint64_t)B * inD, 0.f);
+        const float* W = Ws[l].data();
+        for (uint32_t bb = 0; bb < B; ++bb) {
+            uint64_t aBase = (uint64_t)bb * inD;
+            uint64_t zBase = (uint64_t)bb * outD;
+            for (uint32_t i = 0; i < inD; ++i) {
+                float acc = 0.f;
+                for (uint32_t o = 0; o < outD; ++o) acc += dZ[l][zBase + o] * W[i * outD + o];
+                dA[l][aBase + i] = acc;
+            }
+        }
+    }
+
+    dA0 = std::move(dA[0]);
+}
+
+// =====================================================================================
+// 5) CLI parse
+// =====================================================================================
+static uint32_t argU32(int argc, char** argv, const std::string& key, uint32_t def) {
+    std::string p = "--" + key + "=";
     for (int i = 1; i < argc; ++i) {
         std::string s(argv[i]);
-        if (s.rfind(prefix, 0) == 0) {
-            return (uint32_t)std::stoul(s.substr(prefix.size()));
-        }
+        if (s.rfind(p, 0) == 0) return (uint32_t)std::stoul(s.substr(p.size()));
+    }
+    return def;
+}
+static float argF32(int argc, char** argv, const std::string& key, float def) {
+    std::string p = "--" + key + "=";
+    for (int i = 1; i < argc; ++i) {
+        std::string s(argv[i]);
+        if (s.rfind(p, 0) == 0) return std::stof(s.substr(p.size()));
     }
     return def;
 }
 
+// =====================================================================================
+// 6) Push constants structs（按 shaders 各自需要定义）
+// =====================================================================================
+struct PCForward { uint32_t Batch, InDim, OutDim, UseRelu; };
+struct PCMSE     { uint32_t N; float scale; uint32_t _p0, _p1; };
+struct PCReduce  { uint32_t N, _p1, _p2, _p3; };
+struct PCGradIn  { uint32_t Batch, InDim, OutDim, UseReluMask; };
+struct PCGradDB  { uint32_t Batch, OutDim, UseReluMask, _pad; };
+struct PCGradDW  { uint32_t Batch, InDim, OutDim, UseReluMask; };
+struct PCSGD     { uint32_t N; float lr; uint32_t _p2, _p3; };
+
 int main(int argc, char** argv) {
     try {
-        // 0) init dynamic dispatcher（不用 vk::DynamicLoader，避免 headers 版本变更坑）
+        // ---------------------------------------------------------------------------------
+        // Vulkan-Hpp dynamic dispatcher 初始化（不使用 vk::DynamicLoader，避免 headers 版本命名坑）
+        // ---------------------------------------------------------------------------------
         VULKAN_HPP_DEFAULT_DISPATCHER.init(::vkGetInstanceProcAddr);
 
-        // ------------------- 你可以用命令行改网络配置 -------------------
-        // hiddenLayers: 1~5
-        uint32_t Batch        = parseArgU32(argc, argv, "batch", 4096);
-        uint32_t DimIn        = parseArgU32(argc, argv, "in",    128);
-        uint32_t DimOut       = parseArgU32(argc, argv, "out",   16);
-        uint32_t HiddenLayers = parseArgU32(argc, argv, "hidden", 3);
-        uint32_t HiddenDim    = parseArgU32(argc, argv, "h",     64);
+        // -------------------- 网络配置（支持 1~5 hidden） --------------------
+        uint32_t Batch        = argU32(argc, argv, "batch", 1024);
+        uint32_t DimIn        = argU32(argc, argv, "in", 128);
+        uint32_t DimOut       = argU32(argc, argv, "out", 16);
+        uint32_t HiddenLayers = argU32(argc, argv, "hidden", 3);
+        uint32_t HiddenDim    = argU32(argc, argv, "h", 64);
+        uint32_t Steps        = argU32(argc, argv, "steps", 1);
+        float lr              = argF32(argc, argv, "lr", 1e-2f);
 
-        if (HiddenLayers < 1 || HiddenLayers > 5) {
-            throw std::runtime_error("hiddenLayers must be in [1,5]. Use --hidden=1..5");
-        }
+        if (HiddenLayers < 1 || HiddenLayers > 5) throw std::runtime_error("hidden must be 1..5");
 
-        // dims = [Din, HiddenDim, ..., HiddenDim, Dout]
         std::vector<uint32_t> dims;
         dims.push_back(DimIn);
         for (uint32_t i = 0; i < HiddenLayers; ++i) dims.push_back(HiddenDim);
         dims.push_back(DimOut);
+        const uint32_t L = HiddenLayers + 1;
 
-        const uint32_t L = HiddenLayers + 1; // 总层数（含输出层）
-        std::cout << "MLP config: Batch=" << Batch
+        std::cout << "Config: B=" << Batch
                   << " Din=" << DimIn
-                  << " HiddenLayers=" << HiddenLayers
-                  << " HiddenDim=" << HiddenDim
+                  << " hidden=" << HiddenLayers
+                  << " H=" << HiddenDim
                   << " Dout=" << DimOut
-                  << " (TotalLayers=" << L << ")\n";
+                  << " L=" << L
+                  << " steps=" << Steps
+                  << " lr=" << lr << "\n";
 
-        // ------------------- validation 开关 -------------------
+        // -------------------- validation 开关 --------------------
         bool requestValidation = false;
 #ifdef ENABLE_VULKAN_VALIDATION
         requestValidation = true;
@@ -272,8 +354,8 @@ int main(int argc, char** argv) {
             if (enableDebugUtils) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         }
 
-        // 1) instance + debug messenger
-        vk::ApplicationInfo appInfo("vk_hpp_mlp_demo", 1, "NoEngine", 1, VK_API_VERSION_1_1);
+        // -------------------- instance + debug messenger --------------------
+        vk::ApplicationInfo appInfo("vk_mlp_train_demo", 1, "NoEngine", 1, VK_API_VERSION_1_1);
 
         vk::DebugUtilsMessengerCreateInfoEXT dbgCI{};
         VkDebugUtilsMessengerCreateInfoEXT dbgCI_C{};
@@ -303,7 +385,7 @@ int main(int argc, char** argv) {
         vk::raii::DebugUtilsMessengerEXT messenger{nullptr};
         if (enableDebugUtils) messenger = vk::raii::DebugUtilsMessengerEXT(instance, dbgCI);
 
-        // 2) pick physical device + compute queue family
+        // -------------------- pick physical device + compute queue family --------------------
         vk::raii::PhysicalDevices physicalDevices(instance);
         if (physicalDevices.empty()) throw std::runtime_error("No Vulkan physical device found.");
 
@@ -338,279 +420,703 @@ int main(int argc, char** argv) {
         std::cout << "Using GPU: " << props.deviceName << "\n";
 
         bool supportsTimestamps = (chosenQFP.timestampValidBits != 0);
-        std::cout << "timestampPeriod: " << props.limits.timestampPeriod << " ns/tick\n";
-        std::cout << "queue timestampValidBits: " << chosenQFP.timestampValidBits << "\n";
+        std::cout << "supportsTimestamps: " << (supportsTimestamps ? "YES" : "NO")
+                  << " timestampPeriod=" << props.limits.timestampPeriod << " ns/tick\n";
 
-        // 3) device + queue
+        // -------------------- device + queue --------------------
         float prio = 1.0f;
         vk::DeviceQueueCreateInfo dqci({}, computeQF, 1, &prio);
         vk::DeviceCreateInfo dci({}, 1, &dqci);
 
         vk::raii::Device device(physR, dci);
         VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
-
         vk::Queue queue = device.getQueue(computeQF, 0);
 
-        // 4) command pool + cmd buffer
+        // -------------------- command pool + cmd buffer --------------------
         vk::raii::CommandPool cmdPool(device, vk::CommandPoolCreateInfo(
             vk::CommandPoolCreateFlagBits::eResetCommandBuffer, computeQF));
         vk::raii::CommandBuffers cmdBuffers(device, vk::CommandBufferAllocateInfo(
             *cmdPool, vk::CommandBufferLevel::ePrimary, 1));
         vk::CommandBuffer cmd = *cmdBuffers.front();
 
-        // 5) allocate buffers:
-        //    X[0] 是输入，X[l] 是第 l 层输出（l=1..L）
-        //    W[l], B[l] 是第 l 层参数（l=0..L-1）
+        // -------------------- memory policy（教学/查错：全 HOST_VISIBLE） --------------------
         vk::MemoryPropertyFlags hostMem =
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 
-        std::vector<MappedBuffer> X; X.reserve(L + 1);
-        std::vector<MappedBuffer> W; W.reserve(L);
-        std::vector<MappedBuffer> B; B.reserve(L);
+        auto bytes = [](uint64_t n) { return vk::DeviceSize(n * sizeof(float)); };
+        auto ceilDiv = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
 
-        auto bufBytes = [](uint64_t nElem) { return vk::DeviceSize(nElem * sizeof(float)); };
+        // =====================================================================================
+        // 资源规划：
+        //   Activations: A[0..L]  (A[0]=input, A[L]=output)
+        //   Weights/Bias: W[0..L-1], B[0..L-1]
+        //   Gradients:
+        //     dA[0..L]（dA[L] = dY from MSE）
+        //     dW[0..L-1], dB[0..L-1]
+        //   Targets: T (same shape as A[L])
+        //   Loss terms: lossTerm (N elems), and reduce buffers (multi-pass)
+        // =====================================================================================
+        std::vector<MappedBuffer> A;  A.reserve(L + 1);
+        std::vector<MappedBuffer> dA; dA.reserve(L + 1);
+        std::vector<MappedBuffer> W;  W.reserve(L);
+        std::vector<MappedBuffer> b;  b.reserve(L);
+        std::vector<MappedBuffer> dW; dW.reserve(L);
+        std::vector<MappedBuffer> db; db.reserve(L);
 
-        // X buffers
-        X.emplace_back(device, phys, bufBytes(uint64_t(Batch) * dims[0]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+        // A[0]
+        A.emplace_back(device, phys, bytes((uint64_t)Batch * dims[0]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+        dA.emplace_back(device, phys, bytes((uint64_t)Batch * dims[0]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+
+        // A[1..L]
         for (uint32_t l = 0; l < L; ++l) {
-            X.emplace_back(device, phys, bufBytes(uint64_t(Batch) * dims[l + 1]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            A.emplace_back(device, phys, bytes((uint64_t)Batch * dims[l + 1]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            dA.emplace_back(device, phys, bytes((uint64_t)Batch * dims[l + 1]), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
         }
 
-        // W/B per layer
+        // W/b and grads
         for (uint32_t l = 0; l < L; ++l) {
-            uint64_t wElems = uint64_t(dims[l]) * uint64_t(dims[l + 1]);
-            uint64_t bElems = uint64_t(dims[l + 1]);
-            W.emplace_back(device, phys, bufBytes(wElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
-            B.emplace_back(device, phys, bufBytes(bElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            uint64_t wElems = (uint64_t)dims[l] * dims[l + 1];
+            uint64_t bElems = (uint64_t)dims[l + 1];
+            W.emplace_back(device, phys, bytes(wElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            b.emplace_back(device, phys, bytes(bElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            dW.emplace_back(device, phys, bytes(wElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+            db.emplace_back(device, phys, bytes(bElems), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
         }
 
-        // 6) init data (random)
+        // Target T (B * DimOut)
+        MappedBuffer Tbuf(device, phys, bytes((uint64_t)Batch * DimOut), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+
+        // loss term buffer (N = B * DimOut)
+        uint32_t Nloss = Batch * DimOut;
+        MappedBuffer lossTerm(device, phys, bytes((uint64_t)Nloss), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+
+        // reduction ping-pong buffers（最大不会超过 Nloss，逐轮变小）
+        // 注意：reduce 输出长度约等于 ceil(N / (2*256))
+        // 我们准备两块足够大（Nloss）当 ping-pong，简单粗暴但最稳。
+        MappedBuffer reduceA(device, phys, bytes((uint64_t)Nloss), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+        MappedBuffer reduceB(device, phys, bytes((uint64_t)Nloss), vk::BufferUsageFlagBits::eStorageBuffer, hostMem);
+
+        // =====================================================================================
+        // 初始化随机数据（输入/参数/目标），并清零 grad
+        // =====================================================================================
         std::mt19937 rng(114514);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
-        // input X0
+        // input A[0]
         {
-            float* x0 = reinterpret_cast<float*>(X[0].mapped);
-            for (uint64_t i = 0; i < uint64_t(Batch) * dims[0]; ++i) x0[i] = dist(rng);
+            float* p = (float*)A[0].mapped;
+            for (uint64_t i = 0; i < (uint64_t)Batch * dims[0]; ++i) p[i] = dist(rng);
         }
-
-        // weights/bias
+        // target
+        {
+            float* p = (float*)Tbuf.mapped;
+            for (uint64_t i = 0; i < (uint64_t)Batch * DimOut; ++i) p[i] = dist(rng);
+        }
+        // params
         for (uint32_t l = 0; l < L; ++l) {
-            float* w = reinterpret_cast<float*>(W[l].mapped);
-            float* b = reinterpret_cast<float*>(B[l].mapped);
-
-            uint64_t wElems = uint64_t(dims[l]) * uint64_t(dims[l + 1]);
-            uint64_t bElems = uint64_t(dims[l + 1]);
-
-            // 小权重更稳定（避免爆）
-            for (uint64_t i = 0; i < wElems; ++i) w[i] = dist(rng) * 0.05f;
-            for (uint64_t i = 0; i < bElems; ++i) b[i] = dist(rng) * 0.01f;
+            float* pw = (float*)W[l].mapped;
+            float* pb = (float*)b[l].mapped;
+            uint64_t wElems = (uint64_t)dims[l] * dims[l + 1];
+            uint64_t bElems = (uint64_t)dims[l + 1];
+            for (uint64_t i = 0; i < wElems; ++i) pw[i] = dist(rng) * 0.05f;
+            for (uint64_t i = 0; i < bElems; ++i) pb[i] = dist(rng) * 0.01f;
         }
-
-        // 清空输出 buffers
-        for (uint32_t l = 1; l <= L; ++l) {
-            std::memset(X[l].mapped, 0, size_t(X[l].size));
+        // clear grads & activations
+        for (uint32_t l = 1; l <= L; ++l) std::memset(A[l].mapped, 0, (size_t)A[l].size);
+        for (uint32_t l = 0; l <= L; ++l) std::memset(dA[l].mapped, 0, (size_t)dA[l].size);
+        for (uint32_t l = 0; l < L; ++l) {
+            std::memset(dW[l].mapped, 0, (size_t)dW[l].size);
+            std::memset(db[l].mapped, 0, (size_t)db[l].size);
         }
+        std::memset(lossTerm.mapped, 0, (size_t)lossTerm.size);
+        std::memset(reduceA.mapped, 0, (size_t)reduceA.size);
+        std::memset(reduceB.mapped, 0, (size_t)reduceB.size);
 
-        // 7) descriptor layout: X, W, B, Y
-        std::array<vk::DescriptorSetLayoutBinding, 4> bindings = {
-            vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute),
-            vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute),
-            vk::DescriptorSetLayoutBinding(2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute),
-            vk::DescriptorSetLayoutBinding(3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute),
+        // =====================================================================================
+        // DescriptorSetLayout 的意义（非常重要）：
+        // - layout = “shaders 的参数签名”
+        // - descriptor set = “一次 dispatch 使用的具体参数实例”
+        //
+        // 我们会为不同 shaders 准备不同 layout（因为 binding 个数不一样）。
+        // =====================================================================================
+        auto makeDSL = [&](std::vector<vk::DescriptorSetLayoutBinding> bs) {
+            return vk::raii::DescriptorSetLayout(device, vk::DescriptorSetLayoutCreateInfo({}, (uint32_t)bs.size(), bs.data()));
         };
-        vk::raii::DescriptorSetLayout dsl(device, vk::DescriptorSetLayoutCreateInfo({}, (uint32_t)bindings.size(), bindings.data()));
 
-        /*
-          DescriptorPool 的关键点（你已经踩到并修了）：
-          - vkFreeDescriptorSets 只有在 pool 创建时带 eFreeDescriptorSet 才合法
-          - vk::raii::DescriptorSets 析构通常会调用 free（更 RAII）
-          所以这里必须加 eFreeDescriptorSet，避免 validation 报错。
-        */
-        vk::DescriptorPoolSize poolSize(vk::DescriptorType::eStorageBuffer, 4 * L);
+        // forward: X,W,B,Y (4)
+        auto dslForward = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // mse_prepare: Y,T,dY,lossTerm (4)
+        auto dslMSE = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // reduce_sum: In,Out (2)
+        auto dslReduce = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // grad_db: dOut,AOut,db (3)
+        auto dslGradDB = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // grad_dw: AIn,dOut,AOut,dW (4)
+        auto dslGradDW = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // grad_input: dOut,W,AOut,dIn (4)
+        auto dslGradIn = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // sgd_update_w: W,dW (2)
+        auto dslSGDW = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // sgd_update_b: b,db (2)
+        auto dslSGDB = makeDSL({
+            {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        });
+
+        // =====================================================================================
+        // DescriptorPool（你之前踩过的关键点）：
+        // - vk::raii::DescriptorSet 在析构时通常会调用 vkFreeDescriptorSets
+        // - 只有 pool 创建时带 eFreeDescriptorSet，才允许 free 单个 set
+        // - 否则只能整体 destroy pool
+        //
+        // 所以：我们统一加 eFreeDescriptorSet，最省心。
+        // =====================================================================================
+        uint32_t maxSets = L + 1 + 16 + 3 * L + 2 * L;
+        uint32_t maxDesc = 4 * maxSets;
+
+        vk::DescriptorPoolSize ps(vk::DescriptorType::eStorageBuffer, maxDesc);
         vk::raii::DescriptorPool descPool(device,
-            vk::DescriptorPoolCreateInfo(
-                vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, // <-- 你修复的关键
-                L,                                                     // maxSets
-                1,                                                     // poolSizeCount
-                &poolSize));
+            vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, maxSets, 1, &ps));
 
-        // 8) pipeline layout + pipeline
-        vk::PushConstantRange pcr(vk::ShaderStageFlagBits::eCompute, 0, sizeof(PushConsts));
-        vk::raii::PipelineLayout pipelineLayout(device, vk::PipelineLayoutCreateInfo({}, 1, &(*dsl), 1, &pcr));
+        // =====================================================================================
+        // PipelineLayout + Pipeline（每个 shaders 一个 pipeline）
+        // =====================================================================================
+        auto makePipeline = [&](const char* spvName, vk::raii::DescriptorSetLayout const& dsl, uint32_t pushSize) {
+            vk::PushConstantRange pcr(vk::ShaderStageFlagBits::eCompute, 0, pushSize);
+            vk::raii::PipelineLayout pl(device, vk::PipelineLayoutCreateInfo({}, 1, &(*dsl), pushSize ? 1u : 0u, pushSize ? &pcr : nullptr));
+            auto spv = readSpvWithFallback(argc, argv, spvName);
+            vk::raii::ShaderModule sm(device, vk::ShaderModuleCreateInfo({}, spv.size(), (const uint32_t*)spv.data()));
+            vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, *sm, "main");
+            vk::ComputePipelineCreateInfo cpci({}, stage, *pl);
+            vk::raii::Pipeline pipe = device.createComputePipeline(nullptr, cpci);
+            struct Pack { vk::raii::PipelineLayout pl; vk::raii::ShaderModule sm; vk::raii::Pipeline pipe; };
+            return Pack{ std::move(pl), std::move(sm), std::move(pipe) };
+        };
 
-        auto spv = readSpvWithFallback(argc, argv, "mlp_layer.comp.spv");
-        vk::raii::ShaderModule shaderModule(device, vk::ShaderModuleCreateInfo(
-            {}, spv.size(), reinterpret_cast<const uint32_t*>(spv.data())));
-        vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, *shaderModule, "main");
-        vk::ComputePipelineCreateInfo cpci({}, stage, *pipelineLayout);
-        vk::raii::Pipeline pipeline = device.createComputePipeline(nullptr, cpci);
+        auto P_forward = makePipeline("mlp_forward.comp.spv", dslForward, sizeof(PCForward));
+        auto P_mse     = makePipeline("mse_prepare.comp.spv", dslMSE, sizeof(PCMSE));
+        auto P_reduce  = makePipeline("reduce_sum.comp.spv", dslReduce, sizeof(PCReduce));
+        auto P_gdin    = makePipeline("mlp_grad_input.comp.spv", dslGradIn, sizeof(PCGradIn));
+        auto P_gdb     = makePipeline("mlp_grad_db.comp.spv", dslGradDB, sizeof(PCGradDB));
+        auto P_gdw     = makePipeline("mlp_grad_dw.comp.spv", dslGradDW, sizeof(PCGradDW));
+        auto P_sgdw    = makePipeline("sgd_update_w.comp.spv", dslSGDW, sizeof(PCSGD));
+        auto P_sgdb    = makePipeline("sgd_update_b.comp.spv", dslSGDB, sizeof(PCSGD));
 
-        // 9) 为每一层预先创建 descriptor set（避免 cmd buffer 里更新 descriptor）
-        //    set[l] 绑定：X[l] (input), W[l], B[l], X[l+1] (output)
-        std::vector<vk::raii::DescriptorSet> layerSets;
-        layerSets.reserve(L);
-
-        for (uint32_t l = 0; l < L; ++l) {
+        // =====================================================================================
+        // 预创建 descriptor sets（教学上更清晰，也避免 cmd 中途 update descriptor）
+        // =====================================================================================
+        auto allocSet = [&](vk::raii::DescriptorSetLayout const& dsl) {
             vk::raii::DescriptorSets sets(device, vk::DescriptorSetAllocateInfo(*descPool, 1, &(*dsl)));
-            vk::raii::DescriptorSet set = std::move(sets.front()); // 取出唯一的那个 set
+            return std::move(sets.front());
+        };
+        auto writeBuf = [&](vk::DescriptorSet set, uint32_t binding, vk::Buffer buf, vk::DeviceSize sz) {
+            vk::DescriptorBufferInfo bi(buf, 0, sz);
+            vk::WriteDescriptorSet w(set, binding, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &bi);
+            device.updateDescriptorSets(w, {});
+        };
 
-            vk::DescriptorBufferInfo infoX(*X[l].buffer,   0, X[l].size);
-            vk::DescriptorBufferInfo infoW(*W[l].buffer,   0, W[l].size);
-            vk::DescriptorBufferInfo infoB(*B[l].buffer,   0, B[l].size);
-            vk::DescriptorBufferInfo infoY(*X[l+1].buffer, 0, X[l+1].size);
-
-            std::array<vk::WriteDescriptorSet, 4> writes = {
-                vk::WriteDescriptorSet(*set, 0, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &infoX),
-                vk::WriteDescriptorSet(*set, 1, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &infoW),
-                vk::WriteDescriptorSet(*set, 2, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &infoB),
-                vk::WriteDescriptorSet(*set, 3, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &infoY),
-            };
-            device.updateDescriptorSets(writes, {});
-
-            layerSets.emplace_back(std::move(set));
+        // forward sets per layer
+        std::vector<vk::raii::DescriptorSet> setForward; setForward.reserve(L);
+        for (uint32_t l = 0; l < L; ++l) {
+            auto s = allocSet(dslForward);
+            writeBuf(*s, 0, *A[l].buffer,   A[l].size);
+            writeBuf(*s, 1, *W[l].buffer,   W[l].size);
+            writeBuf(*s, 2, *b[l].buffer,   b[l].size);
+            writeBuf(*s, 3, *A[l+1].buffer, A[l+1].size);
+            setForward.emplace_back(std::move(s));
         }
 
-        // 10) timestamp query (optional)
+        // mse set: Y=A[L], T, dY=dA[L], lossTerm
+        auto setMSE = allocSet(dslMSE);
+        writeBuf(*setMSE, 0, *A[L].buffer,  A[L].size);
+        writeBuf(*setMSE, 1, *Tbuf.buffer,  Tbuf.size);
+        writeBuf(*setMSE, 2, *dA[L].buffer, dA[L].size);
+        writeBuf(*setMSE, 3, *lossTerm.buffer, lossTerm.size);
+
+        // =====================================================================================
+        // Reduce descriptor sets（方案 A）：预创建 3 个 reduce set，整个程序复用
+        //
+        // reduce_sum.comp 只有两个 binding：In / Out。
+        // reduce 的 in/out 组合只有三种：
+        //   1) lossTerm -> reduceA
+        //   2) reduceA  -> reduceB
+        //   3) reduceB  -> reduceA
+        //
+        // 这样 runOneStep 里只需要 bind，不需要 alloc/free，不会再触发
+        // “VkDescriptorSet was destroy or updated without UPDATE_AFTER_BIND”。
+        // =====================================================================================
+        auto setReduceLossToA = allocSet(dslReduce);
+        writeBuf(*setReduceLossToA, 0, *lossTerm.buffer, lossTerm.size);
+        writeBuf(*setReduceLossToA, 1, *reduceA.buffer, reduceA.size);
+
+        auto setReduceAToB = allocSet(dslReduce);
+        writeBuf(*setReduceAToB, 0, *reduceA.buffer, reduceA.size);
+        writeBuf(*setReduceAToB, 1, *reduceB.buffer, reduceB.size);
+
+        auto setReduceBToA = allocSet(dslReduce);
+        writeBuf(*setReduceBToA, 0, *reduceB.buffer, reduceB.size);
+        writeBuf(*setReduceBToA, 1, *reduceA.buffer, reduceA.size);
+
+        // backward sets per layer:
+        std::vector<vk::raii::DescriptorSet> setGDB, setGDW, setGDIN;
+        setGDB.reserve(L); setGDW.reserve(L); setGDIN.reserve(L);
+
+        for (uint32_t l = 0; l < L; ++l) {
+            // grad_db uses dOut=dA[l+1], AOut=A[l+1], db= db[l]
+            auto sdb = allocSet(dslGradDB);
+            writeBuf(*sdb, 0, *dA[l+1].buffer, dA[l+1].size);
+            writeBuf(*sdb, 1, *A[l+1].buffer,  A[l+1].size);
+            writeBuf(*sdb, 2, *db[l].buffer,   db[l].size);
+            setGDB.emplace_back(std::move(sdb));
+
+            // grad_dw uses AIn=A[l], dOut=dA[l+1], AOut=A[l+1], dW=dW[l]
+            auto sdw = allocSet(dslGradDW);
+            writeBuf(*sdw, 0, *A[l].buffer,    A[l].size);
+            writeBuf(*sdw, 1, *dA[l+1].buffer, dA[l+1].size);
+            writeBuf(*sdw, 2, *A[l+1].buffer,  A[l+1].size);
+            writeBuf(*sdw, 3, *dW[l].buffer,   dW[l].size);
+            setGDW.emplace_back(std::move(sdw));
+
+            // grad_input uses dOut=dA[l+1], W, AOut=A[l+1], dIn=dA[l]
+            auto sdin = allocSet(dslGradIn);
+            writeBuf(*sdin, 0, *dA[l+1].buffer, dA[l+1].size);
+            writeBuf(*sdin, 1, *W[l].buffer,    W[l].size);
+            writeBuf(*sdin, 2, *A[l+1].buffer,  A[l+1].size);
+            writeBuf(*sdin, 3, *dA[l].buffer,   dA[l].size);
+            setGDIN.emplace_back(std::move(sdin));
+        }
+
+        // SGD sets per layer
+        std::vector<vk::raii::DescriptorSet> setSGDW, setSGDB;
+        setSGDW.reserve(L); setSGDB.reserve(L);
+        for (uint32_t l = 0; l < L; ++l) {
+            auto sw = allocSet(dslSGDW);
+            writeBuf(*sw, 0, *W[l].buffer,  W[l].size);
+            writeBuf(*sw, 1, *dW[l].buffer, dW[l].size);
+            setSGDW.emplace_back(std::move(sw));
+
+            auto sb = allocSet(dslSGDB);
+            writeBuf(*sb, 0, *b[l].buffer,  b[l].size);
+            writeBuf(*sb, 1, *db[l].buffer, db[l].size);
+            setSGDB.emplace_back(std::move(sb));
+        }
+
+        // Timestamp query（可选）
         vk::raii::QueryPool queryPool{nullptr};
-        if (supportsTimestamps) {
-            queryPool = vk::raii::QueryPool(device, vk::QueryPoolCreateInfo({}, vk::QueryType::eTimestamp, 2, {}));
-        }
+        if (supportsTimestamps) queryPool = vk::raii::QueryPool(device, vk::QueryPoolCreateInfo({}, vk::QueryType::eTimestamp, 2, {}));
 
-        // 11) record cmd buffer: 多层 dispatch + 层间 compute barrier
-        cmd.begin(vk::CommandBufferBeginInfo{});
+        // =====================================================================================
+        // 训练 loop：每 step 录制一次命令并执行（为了读起来清楚，先不做 persistent cmd）
+        // =====================================================================================
+        auto runOneStep = [&](uint32_t stepIndex) -> float {
+            // 清零中间输出/梯度（简化：每 step 都从零开始）
+            for (uint32_t l = 1; l <= L; ++l) std::memset(A[l].mapped, 0, (size_t)A[l].size);
+            for (uint32_t l = 0; l <= L; ++l) std::memset(dA[l].mapped, 0, (size_t)dA[l].size);
+            for (uint32_t l = 0; l < L; ++l) {
+                std::memset(dW[l].mapped, 0, (size_t)dW[l].size);
+                std::memset(db[l].mapped, 0, (size_t)db[l].size);
+            }
+            std::memset(lossTerm.mapped, 0, (size_t)lossTerm.size);
+            std::memset(reduceA.mapped, 0, (size_t)reduceA.size);
+            std::memset(reduceB.mapped, 0, (size_t)reduceB.size);
 
-        if (supportsTimestamps) {
-            cmd.resetQueryPool(*queryPool, 0, 2);
-            cmd.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, *queryPool, 0);
-        }
+            cmd.reset({});
+            cmd.begin(vk::CommandBufferBeginInfo{});
 
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+            if (supportsTimestamps) {
+                cmd.resetQueryPool(*queryPool, 0, 2);
+                cmd.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, *queryPool, 0);
+            }
 
-        auto ceilDiv = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
+            // ---------------- forward ----------------
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_forward.pipe);
 
-        for (uint32_t l = 0; l < L; ++l) {
-            uint32_t inD  = dims[l];
-            uint32_t outD = dims[l + 1];
-            uint32_t useRelu = (l == L - 1) ? 0u : 1u;
+            for (uint32_t l = 0; l < L; ++l) {
+                uint32_t inD = dims[l], outD = dims[l+1];
+                uint32_t useRelu = (l == L - 1) ? 0u : 1u;
 
-            // 绑定该层的 descriptor set（input/weight/bias/output 都固定）
-            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayout, 0, {*layerSets[l]}, {});
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_forward.pl, 0, {*setForward[l]}, {});
+                PCForward pc{Batch, inD, outD, useRelu};
+                cmd.pushConstants(*P_forward.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
 
-            PushConsts pc{Batch, inD, outD, useRelu};
-            cmd.pushConstants(*pipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(PushConsts), &pc);
+                // local_size_x=32; x covers outD, y covers Batch
+                cmd.dispatch(ceilDiv(outD, 32), Batch, 1);
 
-            // dispatch 维度：
-            // - x 方向覆盖 outDim（每个线程负责一个 out neuron）
-            // - y 方向覆盖 Batch（每个线程负责一个 batch 样本）
-            uint32_t gx = ceilDiv(outD, 32);  // local_size_x=32
-            uint32_t gy = Batch;
-            cmd.dispatch(gx, gy, 1);
+                // 层间依赖：A[l+1] 被写，下一层要读
+                if (l + 1 < L) {
+                    vk::BufferMemoryBarrier bmb(
+                        vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                        *A[l+1].buffer, 0, A[l+1].size
+                    );
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                        vk::PipelineStageFlagBits::eComputeShader,
+                                        {}, nullptr, bmb, nullptr);
+                }
+            }
 
-            // 层间依赖：下一层要读 X[l+1]，这一层刚写完 X[l+1]
-            // 这属于 compute->compute 的“同队列同 stage”依赖，也要显式 barrier 保证可见性/顺序。
-            if (l + 1 < L) {
-                vk::BufferMemoryBarrier bmb(
-                    vk::AccessFlagBits::eShaderWrite,
-                    vk::AccessFlagBits::eShaderRead,
+            // ---------------- MSE: produce dY (into dA[L]) and lossTerm ----------------
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_mse.pipe);
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_mse.pl, 0, {*setMSE}, {});
+            {
+                float scale = 2.0f / float((uint64_t)Batch * DimOut);
+                PCMSE pc{Nloss, scale, 0, 0};
+                cmd.pushConstants(*P_mse.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                cmd.dispatch(ceilDiv(Nloss, 256), 1, 1);
+            }
+
+            // barrier: lossTerm written -> reduce reads; dA[L] written -> backward reads
+            {
+                vk::BufferMemoryBarrier bm1(
+                    vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                    *X[l+1].buffer, 0, X[l+1].size
+                    *lossTerm.buffer, 0, lossTerm.size
                 );
-                cmd.pipelineBarrier(
-                    vk::PipelineStageFlagBits::eComputeShader,
-                    vk::PipelineStageFlagBits::eComputeShader,
-                    {}, nullptr, bmb, nullptr
+                vk::BufferMemoryBarrier bm2(
+                    vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                    *dA[L].buffer, 0, dA[L].size
                 );
+                std::array<vk::BufferMemoryBarrier, 2> arr{bm1, bm2};
+                cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                    vk::PipelineStageFlagBits::eComputeShader,
+                                    {}, nullptr, arr, nullptr);
             }
-        }
 
-        if (supportsTimestamps) {
-            cmd.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, *queryPool, 1);
-        }
+            // ---------------- Reduce lossTerm to one scalar (sum) ----------------
+            // 方案 A：只 bind 预创建的 3 个 reduce set，不在 runOneStep 里 alloc/free/update descriptor
+            //
+            // pass0: lossTerm -> reduceA
+            // pass1+: reduceA <-> reduceB ping-pong，直到 curN==1
+            //
+            // 注意：最终 scalar 落在哪个 buffer 取决于 ping-pong 轮数，我们用 scalarBuf/scalarInA 记录。
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_reduce.pipe);
 
-        // 最终输出 X[L]：compute 写 -> host 读
-        {
-            vk::BufferMemoryBarrier bmb(
-                vk::AccessFlagBits::eShaderWrite,
-                vk::AccessFlagBits::eHostRead,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                *X[L].buffer, 0, X[L].size
-            );
-            cmd.pipelineBarrier(
-                vk::PipelineStageFlagBits::eComputeShader,
-                vk::PipelineStageFlagBits::eHost,
-                {}, nullptr, bmb, nullptr
-            );
-        }
+            uint32_t curN = Nloss;
 
-        cmd.end();
+            // inIsA 表示“下一轮输入”是否来自 reduceA
+            bool inIsA = true;
 
-        // 12) submit + fence timing (wall time)
-        vk::raii::Fence fence(device, vk::FenceCreateInfo{});
-        vk::SubmitInfo si({}, {}, {}, 1, &cmd);
+            // 记录最终标量所在
+            vk::Buffer scalarBuf = *reduceA.buffer;
+            bool scalarInA = true;
 
-        auto t0 = std::chrono::high_resolution_clock::now();
-        queue.submit(si, *fence);
-        vk::Result wr = device.waitForFences(*fence, VK_TRUE, UINT64_MAX);
-        if (wr != vk::Result::eSuccess) throw std::runtime_error("waitForFences failed");
-        auto t1 = std::chrono::high_resolution_clock::now();
-        double gpuWallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            // ---- pass0：lossTerm -> reduceA ----
+            {
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_reduce.pl, 0, {*setReduceLossToA}, {});
+                PCReduce pc{curN, 0, 0, 0};
+                cmd.pushConstants(*P_reduce.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
 
-        // 13) GPU timestamp timing (optional)
-        double gpuTimestampMs = -1.0;
-        if (supportsTimestamps) {
-            std::array<uint64_t, 2> ts{};
-            vk::Device rawDevice = *device;
-            vk::Result r = rawDevice.getQueryPoolResults(
-                *queryPool, 0, 2,
-                sizeof(ts), ts.data(),
-                sizeof(uint64_t),
-                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait
-            );
-            if (r == vk::Result::eSuccess) {
-                double elapsedNs = double(ts[1] - ts[0]) * double(props.limits.timestampPeriod);
-                gpuTimestampMs = elapsedNs / 1e6;
+                uint32_t groups = ceilDiv(curN, 256u * 2u);
+                cmd.dispatch(groups, 1, 1);
+
+                // barrier：reduceA 写完，后续轮要读
+                vk::BufferMemoryBarrier bmb(
+                    vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                    *reduceA.buffer, 0, reduceA.size
+                );
+                cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                    vk::PipelineStageFlagBits::eComputeShader,
+                                    {}, nullptr, bmb, nullptr);
+
+                curN = groups;
+                inIsA = true;
+
+                scalarBuf = *reduceA.buffer;
+                scalarInA = true;
             }
-        }
 
-        // 14) CPU reference forward + compare
-        // 把 GPU 侧用到的参数复制成 CPU 侧 vector，保证完全一致
-        std::vector<std::vector<float>> Ws(L), Bs(L);
-        for (uint32_t l = 0; l < L; ++l) {
-            uint64_t wElems = uint64_t(dims[l]) * uint64_t(dims[l + 1]);
-            uint64_t bElems = uint64_t(dims[l + 1]);
-            Ws[l].assign((float*)W[l].mapped, (float*)W[l].mapped + wElems);
-            Bs[l].assign((float*)B[l].mapped, (float*)B[l].mapped + bElems);
-        }
+            // ---- pass1+：A<->B ping-pong 直到 curN==1 ----
+            while (curN > 1) {
+                uint32_t groups = ceilDiv(curN, 256u * 2u);
 
-        std::vector<float> cpuY(uint64_t(Batch) * DimOut);
-        auto c0 = std::chrono::high_resolution_clock::now();
-        cpuMlpForward(reinterpret_cast<float*>(X[0].mapped), cpuY.data(), Batch, dims, Ws, Bs);
-        auto c1 = std::chrono::high_resolution_clock::now();
-        double cpuMs = std::chrono::duration<double, std::milli>(c1 - c0).count();
+                if (inIsA) {
+                    // In=reduceA, Out=reduceB
+                    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_reduce.pl, 0, {*setReduceAToB}, {});
+                    PCReduce pc{curN, 0, 0, 0};
+                    cmd.pushConstants(*P_reduce.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(groups, 1, 1);
 
-        float* gpuY = reinterpret_cast<float*>(X[L].mapped);
+                    // barrier：reduceB 写完，下一轮读
+                    vk::BufferMemoryBarrier bmb(
+                        vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                        *reduceB.buffer, 0, reduceB.size
+                    );
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                        vk::PipelineStageFlagBits::eComputeShader,
+                                        {}, nullptr, bmb, nullptr);
 
-        float maxAbsErr = 0.f, maxRelErr = 0.f;
-        for (uint64_t i = 0; i < uint64_t(Batch) * DimOut; ++i) {
-            float g = gpuY[i];
-            float ref = cpuY[i];
-            float absErr = std::fabs(g - ref);
-            float relErr = absErr / (std::fabs(ref) + 1e-6f);
-            maxAbsErr = std::max(maxAbsErr, absErr);
-            maxRelErr = std::max(maxRelErr, relErr);
-        }
+                    scalarBuf = *reduceB.buffer;
+                    scalarInA = false;
+                    inIsA = false; // 下一轮输入来自 B
+                } else {
+                    // In=reduceB, Out=reduceA
+                    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_reduce.pl, 0, {*setReduceBToA}, {});
+                    PCReduce pc{curN, 0, 0, 0};
+                    cmd.pushConstants(*P_reduce.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(groups, 1, 1);
 
-        std::cout << "\nMLP forward done.\n";
-        std::cout << "Max abs error: " << maxAbsErr << "\n";
-        std::cout << "Max rel error: " << maxRelErr << "\n";
-        std::cout << "Sample Y[0]: gpu=" << gpuY[0] << " cpu=" << cpuY[0] << "\n";
-        std::cout << "CPU time: " << cpuMs << " ms\n";
-        std::cout << "GPU time (submit->fence wall): " << gpuWallMs << " ms\n";
-        if (supportsTimestamps && gpuTimestampMs >= 0.0) {
-            std::cout << "GPU time (timestamps): " << gpuTimestampMs << " ms\n";
-        } else {
-            std::cout << "GPU timestamps unsupported/unavailable -> skipped.\n";
+                    // barrier：reduceA 写完，下一轮读
+                    vk::BufferMemoryBarrier bmb(
+                        vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                        *reduceA.buffer, 0, reduceA.size
+                    );
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                        vk::PipelineStageFlagBits::eComputeShader,
+                                        {}, nullptr, bmb, nullptr);
+
+                    scalarBuf = *reduceA.buffer;
+                    scalarInA = true;
+                    inIsA = true; // 下一轮输入来自 A
+                }
+
+                curN = groups;
+            }
+
+            // ---------------- backward (layer L-1 down to 0) ----------------
+            for (int l = (int)L - 1; l >= 0; --l) {
+                uint32_t inD = dims[l], outD = dims[l+1];
+                uint32_t useMask = (l == (int)L - 1) ? 0u : 1u;
+
+                // db
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_gdb.pipe);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_gdb.pl, 0, {*setGDB[l]}, {});
+                {
+                    PCGradDB pc{Batch, outD, useMask, 0};
+                    cmd.pushConstants(*P_gdb.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(outD, 1, 1); // one group per out neuron
+                }
+                // dW
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_gdw.pipe);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_gdw.pl, 0, {*setGDW[l]}, {});
+                {
+                    PCGradDW pc{Batch, inD, outD, useMask};
+                    cmd.pushConstants(*P_gdw.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(outD, inD, 1); // group (o,i)
+                }
+                // dA_in
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_gdin.pipe);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_gdin.pl, 0, {*setGDIN[l]}, {});
+                {
+                    PCGradIn pc{Batch, inD, outD, useMask};
+                    cmd.pushConstants(*P_gdin.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    // local_size = 16x16 => dispatch in tiles
+                    cmd.dispatch(ceilDiv(inD, 16), ceilDiv(Batch, 16), 1);
+                }
+
+                // barrier: dA[l] written -> next layer reads (as dOut)
+                if (l > 0) {
+                    vk::BufferMemoryBarrier bmb(
+                        vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                        *dA[l].buffer, 0, dA[l].size
+                    );
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                        vk::PipelineStageFlagBits::eComputeShader,
+                                        {}, nullptr, bmb, nullptr);
+                }
+            }
+
+            // ---------------- SGD update ----------------
+            for (uint32_t l = 0; l < L; ++l) {
+                // update W
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_sgdw.pipe);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_sgdw.pl, 0, {*setSGDW[l]}, {});
+                {
+                    uint32_t Nw = (uint32_t)((uint64_t)dims[l] * dims[l+1]);
+                    PCSGD pc{Nw, lr, 0, 0};
+                    cmd.pushConstants(*P_sgdw.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(ceilDiv(Nw, 256), 1, 1);
+                }
+
+                // update b
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *P_sgdb.pipe);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *P_sgdb.pl, 0, {*setSGDB[l]}, {});
+                {
+                    uint32_t Nb = dims[l+1];
+                    PCSGD pc{Nb, lr, 0, 0};
+                    cmd.pushConstants(*P_sgdb.pl, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+                    cmd.dispatch(ceilDiv(Nb, 256), 1, 1);
+                }
+            }
+
+            // host-read barriers（我们要读 loss scalar + 做 CPU 对比用）
+            std::array<vk::BufferMemoryBarrier, 3> hostBarriers = {
+                // loss scalar: scalarBuf 的第一个 float
+                vk::BufferMemoryBarrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead,
+                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                        scalarBuf, 0, sizeof(float)),
+                vk::BufferMemoryBarrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead,
+                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                        *A[L].buffer, 0, A[L].size),
+                vk::BufferMemoryBarrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead,
+                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                        *dA[0].buffer, 0, dA[0].size)
+            };
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eHost,
+                                {}, nullptr, hostBarriers, nullptr);
+
+            if (supportsTimestamps) cmd.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, *queryPool, 1);
+
+            cmd.end();
+
+            // submit + fence（wall time）
+            vk::raii::Fence fence(device, vk::FenceCreateInfo{});
+            vk::SubmitInfo si({}, {}, {}, 1, &cmd);
+
+            auto t0 = std::chrono::high_resolution_clock::now();
+            queue.submit(si, *fence);
+            vk::Result wr = device.waitForFences(*fence, VK_TRUE, UINT64_MAX);
+            if (wr != vk::Result::eSuccess) throw std::runtime_error("waitForFences failed");
+            auto t1 = std::chrono::high_resolution_clock::now();
+            double wallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            // 读回 loss scalar（sum），然后 mean = sum/Nloss
+            float lossSum = 0.f;
+            {
+                float* pLoss = (float*)(scalarInA ? reduceA.mapped : reduceB.mapped);
+                lossSum = pLoss[0];
+            }
+            float lossMean = lossSum / float((uint64_t)Batch * DimOut);
+
+            // timestamp（可选）
+            if (supportsTimestamps) {
+                std::array<uint64_t, 2> ts{};
+                vk::Device raw = *device;
+                vk::Result r = raw.getQueryPoolResults(
+                    *queryPool, 0, 2, sizeof(ts), ts.data(), sizeof(uint64_t),
+                    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait
+                );
+                if (r == vk::Result::eSuccess) {
+                    double elapsedNs = double(ts[1] - ts[0]) * double(props.limits.timestampPeriod);
+                    std::cout << "[step " << stepIndex << "] GPU timestamps: " << (elapsedNs / 1e6) << " ms";
+                }
+            }
+            std::cout << "  wall=" << wallMs << " ms  loss=" << lossMean << "\n";
+
+            return lossMean;
+        };
+
+        // =====================================================================================
+        // CPU 对比（一次）：先用当前参数做 CPU forward/backward（不更新）
+        // =====================================================================================
+        auto cpuCheckOnce = [&]() {
+            std::vector<std::vector<float>> Ws(L), Bs(L);
+            for (uint32_t l = 0; l < L; ++l) {
+                uint64_t wElems = (uint64_t)dims[l] * dims[l+1];
+                uint64_t bElems = (uint64_t)dims[l+1];
+                Ws[l].assign((float*)W[l].mapped, (float*)W[l].mapped + wElems);
+                Bs[l].assign((float*)b[l].mapped, (float*)b[l].mapped + bElems);
+            }
+
+            CpuMlpCache cache;
+            cpu_forward_mlp((float*)A[0].mapped, Batch, dims, Ws, Bs, cache);
+
+            std::vector<float> dY;
+            float cpuLoss = cpu_mse_loss_and_dAout(cache.A[L].data(), (float*)Tbuf.mapped, Batch, DimOut, dY);
+
+            std::vector<std::vector<float>> cpu_dW, cpu_db;
+            std::vector<float> cpu_dA0;
+            cpu_backward_mlp_mse(Batch, dims, Ws, cache, dY, cpu_dW, cpu_db, cpu_dA0);
+
+            std::cout << "[CPU ref] loss=" << cpuLoss << "  sampleY0=" << cache.A[L][0] << "\n";
+            return std::tuple{std::move(cpu_dW), std::move(cpu_db), std::move(cpu_dA0), cpuLoss};
+        };
+
+        auto [cpu_dW0, cpu_db0, cpu_dA00, cpuLoss0] = cpuCheckOnce();
+
+        // run training steps
+        for (uint32_t s = 0; s < Steps; ++s) {
+            float gpuLoss = runOneStep(s);
+
+            // step0 做一次对比（dA0 / dW0 / db0）
+            if (s == 0) {
+                // 对比 dA0
+                float maxAbs = 0.f, maxRel = 0.f;
+                float* gpu_dA0 = (float*)dA[0].mapped;
+                for (uint64_t i = 0; i < (uint64_t)Batch * dims[0]; ++i) {
+                    float g = gpu_dA0[i], r = cpu_dA00[i];
+                    float ae = std::fabs(g - r);
+                    float re = ae / (std::fabs(r) + 1e-6f);
+                    maxAbs = std::max(maxAbs, ae);
+                    maxRel = std::max(maxRel, re);
+                }
+                std::cout << "[Compare dA0] maxAbs=" << maxAbs << " maxRel=" << maxRel << "\n";
+
+                // 对比每层 dW/db
+                for (uint32_t l = 0; l < L; ++l) {
+                    float maxAbsW=0.f, maxRelW=0.f;
+                    {
+                        uint64_t n = (uint64_t)dims[l] * dims[l+1];
+                        float* g = (float*)dW[l].mapped;
+                        auto& r = cpu_dW0[l];
+                        for (uint64_t i = 0; i < n; ++i) {
+                            float ae = std::fabs(g[i] - r[i]);
+                            float re = ae / (std::fabs(r[i]) + 1e-6f);
+                            maxAbsW = std::max(maxAbsW, ae);
+                            maxRelW = std::max(maxRelW, re);
+                        }
+                    }
+                    float maxAbsB=0.f, maxRelB=0.f;
+                    {
+                        uint64_t n = (uint64_t)dims[l+1];
+                        float* g = (float*)db[l].mapped;
+                        auto& r = cpu_db0[l];
+                        for (uint64_t i = 0; i < n; ++i) {
+                            float ae = std::fabs(g[i] - r[i]);
+                            float re = ae / (std::fabs(r[i]) + 1e-6f);
+                            maxAbsB = std::max(maxAbsB, ae);
+                            maxRelB = std::max(maxRelB, re);
+                        }
+                    }
+                    std::cout << "[Compare layer " << l << "] dW maxAbs=" << maxAbsW << " maxRel=" << maxRelW
+                              << " | db maxAbs=" << maxAbsB << " maxRel=" << maxRelB << "\n";
+                }
+
+                std::cout << "[Loss CPU=" << cpuLoss0 << " GPU(step0)=" << gpuLoss
+                          << "] (CPU/GPU loss may be different because of floatpoint rounding)\n";
+            }
         }
 
         return 0;
